@@ -1,13 +1,17 @@
-"""Инструменты агента: поиск, HTTP, файлы, терминал, погода, криптовалюта."""
+"""Инструменты агента: поиск, HTTP, файлы, терминал, погода, криптовалюта, валюты, QR, напоминания, калькулятор."""
 
 from __future__ import annotations
 
+import ast
 import ipaddress
 import json
+import math
+import operator
 import shlex
 import socket
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -16,6 +20,10 @@ import requests
 from langchain.tools import tool
 
 from logger import clip, get_logger
+from reminders import add_reminder as store_reminder
+from reminders import cancel_reminder as drop_reminder
+from reminders import list_reminders as fetch_reminders
+from runtime import add_pending_photo, get_chat_id
 
 BASE_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = BASE_DIR / "workspace"
@@ -133,6 +141,61 @@ CURRENCY_ALIASES = {
     "рубли": "rub",
     "рублях": "rub",
 }
+
+FIAT_ALIASES = {
+    "usd": "USD",
+    "доллар": "USD",
+    "доллара": "USD",
+    "долларов": "USD",
+    "доллары": "USD",
+    "eur": "EUR",
+    "евро": "EUR",
+    "rub": "RUB",
+    "rur": "RUB",
+    "руб": "RUB",
+    "рубль": "RUB",
+    "рубля": "RUB",
+    "рублей": "RUB",
+    "рубли": "RUB",
+    "рублях": "RUB",
+}
+
+_CALC_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_CALC_UNARY = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_CALC_FUNCS = {
+    "abs": abs,
+    "round": round,
+    "min": min,
+    "max": max,
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "log": math.log,
+    "log10": math.log10,
+    "log2": math.log2,
+    "exp": math.exp,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "factorial": math.factorial,
+    "degrees": math.degrees,
+    "radians": math.radians,
+}
+_CALC_CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
 
 def _clip(text: str, limit: int) -> str:
@@ -556,6 +619,187 @@ def crypto_price(coin: str, currency: str = "usd") -> str:
         return f"Ошибка получения курса: {exc}"
 
 
+def _fiat_code(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("Не указан код валюты.")
+    alias = FIAT_ALIASES.get(raw.lower())
+    if alias:
+        return alias
+    code = raw.upper()
+    if len(code) != 3 or not code.isalpha():
+        raise ValueError(f"Непонятный код валюты: {value}")
+    return code
+
+
+def _eval_calc(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_calc(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_UNARY:
+        return _CALC_UNARY[type(node.op)](_eval_calc(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _CALC_BINOPS:
+        left = _eval_calc(node.left)
+        right = _eval_calc(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("Слишком большая степень.")
+        return _CALC_BINOPS[type(node.op)](left, right)
+    if isinstance(node, ast.Name) and node.id in _CALC_CONSTS:
+        return _CALC_CONSTS[node.id]
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALC_FUNCS:
+        if node.keywords:
+            raise ValueError("Именованные аргументы в калькуляторе запрещены.")
+        args = [_eval_calc(arg) for arg in node.args]
+        return _CALC_FUNCS[node.func.id](*args)
+    raise ValueError("В выражении есть недопустимая конструкция.")
+
+
+@tool
+def fiat_rate(base: str = "USD", quote: str = "", amount: float = 1.0) -> str:
+    """Узнать курс обычных валют: EUR, USD, RUB и другие ISO-коды.
+
+    base — исходная валюта, quote — целевая. Если quote пустой,
+    вернуть курсы к USD, EUR и RUB. amount — сумма для пересчёта.
+    """
+    logger.info("Инструмент fiat_rate: base=%s quote=%s amount=%s", base, quote, amount)
+    try:
+        base_code = _fiat_code(base)
+        amount = float(amount)
+        response = _http_get(f"https://open.er-api.com/v6/latest/{base_code}")
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("result") != "success":
+            raise ValueError(f"Сервис курсов вернул ошибку: {payload}")
+        rates = payload.get("rates") or {}
+        updated = payload.get("time_last_update_utc") or "неизвестно"
+        targets = [_fiat_code(quote)] if quote.strip() else ["USD", "EUR", "RUB"]
+        lines = [f"Курсы от {base_code}, сумма {amount:g}", f"Обновлено: {updated}"]
+        for code in targets:
+            if code not in rates:
+                raise ValueError(f"Нет курса {base_code}/{code}")
+            converted = amount * float(rates[code])
+            lines.append(f"{amount:g} {base_code} = {converted:.4f} {code}")
+        lines.append("Источник: ExchangeRate-API")
+        output = "\n".join(lines)
+        logger.info("fiat_rate готово: %s", clip(output, 300))
+        return output
+    except Exception as exc:
+        logger.exception("Ошибка получения курса валют")
+        return f"Ошибка получения курса валют: {exc}"
+
+
+@tool
+def generate_qr(text: str) -> str:
+    """Сгенерировать QR-код по тексту или ссылке и сохранить PNG в workspace."""
+    logger.info("Инструмент generate_qr: text=%s", clip(text, 200))
+    payload = (text or "").strip()
+    if not payload:
+        return "Укажи текст или ссылку для QR-кода."
+    if len(payload) > 1000:
+        return "Текст для QR-кода слишком длинный, максимум 1000 символов."
+    try:
+        import qrcode
+
+        image = qrcode.make(payload)
+        filename = f"qr_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        path = WORKSPACE_DIR / filename
+        image.save(path)
+        add_pending_photo(path)
+        logger.info("generate_qr: файл создан %s", path)
+        return f"QR-код создан и будет отправлен в чат. Файл: {path.name}"
+    except Exception as exc:
+        logger.exception("Ошибка генерации QR-кода")
+        return f"Ошибка генерации QR-кода: {exc}"
+
+
+@tool
+def add_reminder(text: str, when: str) -> str:
+    """Создать напоминание в текущем Telegram-чате.
+
+    when: через 10 минут, сегодня в 18:30, завтра в 09:00, 2026-12-30 12:00.
+    """
+    logger.info("Инструмент add_reminder: text=%s when=%s", clip(text, 200), when)
+    chat_id = get_chat_id()
+    if not chat_id:
+        return "Напоминания доступны только из Telegram-чата."
+    if not (text or "").strip():
+        return "Укажи текст напоминания."
+    try:
+        item = store_reminder(chat_id, text, when)
+        output = (
+            f"Напоминание создано.\n"
+            f"ID: {item['id']}\n"
+            f"Когда: {item['remind_at']}\n"
+            f"Текст: {item['text']}"
+        )
+        logger.info("add_reminder готово: %s", item["id"])
+        return output
+    except Exception as exc:
+        logger.exception("Ошибка создания напоминания")
+        return f"Ошибка создания напоминания: {exc}"
+
+
+@tool
+def list_reminders() -> str:
+    """Показать активные напоминания текущего Telegram-чата."""
+    logger.info("Инструмент list_reminders")
+    chat_id = get_chat_id()
+    if not chat_id:
+        return "Напоминания доступны только из Telegram-чата."
+    items = fetch_reminders(chat_id)
+    if not items:
+        return "Активных напоминаний нет."
+    lines = ["Активные напоминания:"]
+    for item in items:
+        lines.append(f"{item['id']}: {item['remind_at']} — {item['text']}")
+    return "\n".join(lines)
+
+
+@tool
+def cancel_reminder(reminder_id: str) -> str:
+    """Отменить напоминание по ID из списка list_reminders."""
+    logger.info("Инструмент cancel_reminder: id=%s", reminder_id)
+    chat_id = get_chat_id()
+    if not chat_id:
+        return "Напоминания доступны только из Telegram-чата."
+    try:
+        item = drop_reminder(chat_id, reminder_id)
+        return f"Напоминание {item['id']} отменено."
+    except Exception as exc:
+        logger.exception("Ошибка отмены напоминания")
+        return f"Ошибка отмены напоминания: {exc}"
+
+
+@tool
+def calculator(expression: str) -> str:
+    """Посчитать сложное математическое выражение.
+
+    Поддерживаются +, -, *, /, **, скобки, pi, e,
+    sqrt, sin, cos, tan, log, log10, exp, factorial, abs, round, min, max.
+    Пример: (12.5 * 3) ** 2 + sqrt(16)
+    """
+    logger.info("Инструмент calculator: expression=%s", clip(expression, 200))
+    raw = (expression or "").strip().replace("^", "**").replace(",", ".")
+    if not raw:
+        return "Укажи выражение для вычисления."
+    if len(raw) > 200:
+        return "Выражение слишком длинное."
+    try:
+        tree = ast.parse(raw, mode="eval")
+        result = _eval_calc(tree)
+        if isinstance(result, float) and result.is_integer():
+            pretty = str(int(result))
+        else:
+            pretty = f"{result:.10g}"
+        output = f"{raw} = {pretty}"
+        logger.info("calculator готово: %s", output)
+        return output
+    except Exception as exc:
+        logger.exception("Ошибка калькулятора")
+        return f"Ошибка калькулятора: {exc}"
+
+
 def get_tools():
     """Вернуть список инструментов для LangChain-агента."""
     tools = [
@@ -567,6 +811,12 @@ def get_tools():
         run_terminal_command,
         get_weather,
         crypto_price,
+        fiat_rate,
+        generate_qr,
+        add_reminder,
+        list_reminders,
+        cancel_reminder,
+        calculator,
     ]
     logger.info("Подключены инструменты: %s", ", ".join(item.name for item in tools))
     return tools

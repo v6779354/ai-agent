@@ -3,28 +3,37 @@
 from __future__ import annotations
 
 import sys
+import time
 from collections import defaultdict
-from threading import Lock
+from threading import Lock, Thread
 
 import telebot
 from telebot.types import Message
 
 from agent import MemoryBook, ask_agent, build_agent, load_settings
 from logger import LOG_FILE, clip, get_logger, setup_logging
+from reminders import pop_due_reminders
+from runtime import pop_pending_photos, reset_chat_context, set_chat_context
 
 setup_logging()
 logger = get_logger("telegram")
 
 TELEGRAM_LIMIT = 4000
 HELP_TEXT = (
-    "Я AI-агент. Могу искать информацию, узнавать погоду и курс криптовалют, "
-    "работать с файлами и безопасными командами.\n\n"
+    "Я AI-агент. Могу искать информацию, узнавать погоду, курсы криптовалют и обычных валют, "
+    "делать QR-коды, ставить напоминания, считать выражения, работать с файлами и безопасными командами.\n\n"
     "Команды:\n"
     "/start — начать\n"
     "/help — справка\n"
     "/memory — резюме диалога\n"
     "/clear — очистить память этого чата\n\n"
-    "Примеры: Какая погода в Москве?  |  Сколько стоит Bitcoin в рублях?"
+    "Примеры:\n"
+    "Какая погода в Москве?\n"
+    "Сколько стоит Bitcoin в рублях?\n"
+    "Курс евро к рублю\n"
+    "Сделай QR для https://example.com\n"
+    "Напомни через 10 минут проверить почту\n"
+    "Посчитай (12.5 * 3) ** 2 + sqrt(16)"
 )
 
 _chat_locks: dict[str, Lock] = defaultdict(Lock)
@@ -112,6 +121,7 @@ def create_bot() -> telebot.TeleBot:
             return
 
         status = None
+        tokens = set_chat_context(chat_id)
         try:
             bot.send_chat_action(chat_id, "typing")
             status = bot.reply_to(message, "Обрабатываю запрос...")
@@ -121,6 +131,10 @@ def create_bot() -> telebot.TeleBot:
             bot.edit_message_text(parts[0], chat_id, status.message_id)
             for extra in parts[1:]:
                 bot.send_message(chat_id, extra)
+            for photo_path in pop_pending_photos():
+                logger.info("Telegram: отправка QR/фото %s chat_id=%s", photo_path, chat_id)
+                with photo_path.open("rb") as photo:
+                    bot.send_photo(chat_id, photo)
             logger.info("Telegram: ответ отправлен chat_id=%s", chat_id)
         except Exception as exc:
             logger.exception("Telegram: ошибка обработки chat_id=%s", chat_id)
@@ -133,6 +147,7 @@ def create_bot() -> telebot.TeleBot:
             except Exception:
                 logger.exception("Telegram: не удалось отправить сообщение об ошибке")
         finally:
+            reset_chat_context(tokens)
             lock.release()
 
     @bot.message_handler(func=lambda message: True, content_types=["photo", "sticker", "voice", "audio", "video", "document"])
@@ -147,6 +162,26 @@ def create_bot() -> telebot.TeleBot:
     return bot
 
 
+def start_reminder_worker(bot: telebot.TeleBot) -> None:
+    def loop() -> None:
+        logger.info("Напоминания: фоновый обработчик запущен")
+        while True:
+            try:
+                for item in pop_due_reminders():
+                    text = f"Напоминание: {item.get('text')}"
+                    logger.info(
+                        "Напоминания: отправка id=%s chat_id=%s",
+                        item.get("id"),
+                        item.get("chat_id"),
+                    )
+                    bot.send_message(int(item["chat_id"]), text)
+            except Exception:
+                logger.exception("Напоминания: ошибка фонового обработчика")
+            time.sleep(5)
+
+    Thread(target=loop, name="reminder-worker", daemon=True).start()
+
+
 def main() -> int:
     logger.info("Telegram: запуск бота")
     print(f"Логи пишутся в {LOG_FILE}")
@@ -155,6 +190,7 @@ def main() -> int:
         me = bot.get_me()
         logger.info("Telegram: бот авторизован как @%s id=%s", me.username, me.id)
         print(f"Бот @{me.username} запущен. Напиши ему в Telegram.")
+        start_reminder_worker(bot)
         bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
     except KeyboardInterrupt:
         logger.info("Telegram: остановка по KeyboardInterrupt")
