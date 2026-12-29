@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+agent/.env
+.venv/
+__pycache__/
+*.pyc
+agent/workspace/
+agent/logs/
